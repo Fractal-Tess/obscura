@@ -149,6 +149,42 @@ fn io_err(msg: String) -> ModuleLoaderError {
     std::io::Error::new(std::io::ErrorKind::Other, msg).into()
 }
 
+/// The client a module graph is fetched over.
+///
+/// A stealth page must load its modules through the same client as the
+/// document. A second client means a second connection pool, so every page
+/// pays an extra TCP and TLS handshake to its own origin, and the modules
+/// arrive with a different TLS fingerprint and header profile than the
+/// navigation that asked for them.
+enum ModuleTransport {
+    Plain(Arc<obscura_net::ObscuraHttpClient>),
+    #[cfg(feature = "stealth")]
+    Stealth(Arc<obscura_net::StealthHttpClient>),
+}
+
+impl ModuleTransport {
+    async fn fetch(
+        &self,
+        url: &ModuleSpecifier,
+        request: obscura_net::ResourceRequest,
+        callbacks: Option<&obscura_net::CallbackRegistry>,
+    ) -> Result<obscura_net::Response, obscura_net::ObscuraNetError> {
+        match self {
+            Self::Plain(client) => {
+                client
+                    .fetch_resource_with_callbacks(url, request, callbacks)
+                    .await
+            }
+            #[cfg(feature = "stealth")]
+            Self::Stealth(client) => {
+                client
+                    .fetch_resource_with_callbacks(url, request, callbacks)
+                    .await
+            }
+        }
+    }
+}
+
 impl ModuleLoader for ObscuraModuleLoader {
     fn resolve(
         &self,
@@ -220,16 +256,22 @@ impl ModuleLoader for ObscuraModuleLoader {
                 let state = state
                     .try_borrow()
                     .map_err(|_| "Module loader page state is already borrowed".to_string())?;
-                let client = state
-                    .http_client
+                #[cfg(feature = "stealth")]
+                let transport = state
+                    .stealth_client
                     .clone()
-                    .ok_or_else(|| "No http_client wired to module loader".to_string())?;
-                Ok((client, state.callbacks.clone()))
+                    .map(ModuleTransport::Stealth)
+                    .or_else(|| state.http_client.clone().map(ModuleTransport::Plain));
+                #[cfg(not(feature = "stealth"))]
+                let transport = state.http_client.clone().map(ModuleTransport::Plain);
+                let transport =
+                    transport.ok_or_else(|| "No http_client wired to module loader".to_string())?;
+                Ok((transport, state.callbacks.clone()))
             })(),
             None => self
                 .standalone_client
                 .clone()
-                .map(|client| (client, None))
+                .map(|client| (ModuleTransport::Plain(client), None))
                 .ok_or_else(|| "No network context wired to module loader".to_string()),
         };
 
@@ -245,11 +287,11 @@ impl ModuleLoader for ObscuraModuleLoader {
             );
 
             match page_network {
-                Ok((client, callbacks)) => {
+                Ok((transport, callbacks)) => {
                     let requested = ModuleSpecifier::parse(&url)
                         .map_err(|e| io_err(format!("Invalid module URL {}: {}", url, e)))?;
-                    let resp = client
-                        .fetch_resource_with_callbacks(
+                    let resp = transport
+                        .fetch(
                             &requested,
                             obscura_net::ResourceRequest::module_script(&document_url, &referrer),
                             callbacks.as_deref(),
