@@ -1,7 +1,7 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use std::net::{IpAddr, SocketAddr};
 
@@ -9,11 +9,15 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, USER_AGENT};
 use reqwest::redirect::Policy;
 use reqwest::{Client, Method};
-use tokio::sync::{RwLock, watch};
+use tokio::sync::RwLock;
 use url::Url;
 
 use crate::cookies::CookieJar;
 use crate::interceptor::{InterceptAction, RequestInterceptor};
+use crate::resource_loader::{
+    ResourceAcquisition, ResourceCacheKey, ResourceLoader, SharedFetchOutcome,
+    insert_response_header,
+};
 
 fn configured_root_paths() -> Vec<std::path::PathBuf> {
     let mut paths = Vec::new();
@@ -840,147 +844,11 @@ pub struct ObscuraHttpClient {
     pub timeout: Duration,
     pub in_flight: Arc<std::sync::atomic::AtomicU32>,
     pub block_trackers: bool,
-    resource_loader: std::sync::Mutex<ResourceLoaderState>,
+    resource_loader: ResourceLoader,
     /// When true, `validate_url` lets localhost / RFC1918 / link-local addresses
     /// through in addition to the `OBSCURA_ALLOW_PRIVATE_NETWORK` env var.
     /// Set via `--allow-private-network` on the CLI (issue #33).
     pub allow_private_network: bool,
-}
-
-const RESOURCE_CACHE_MAX_ENTRIES: usize = 256;
-const RESOURCE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
-
-#[derive(Clone, Debug, Hash, PartialEq, Eq)]
-struct ResourceCacheKey {
-    url: String,
-    resource_type: ResourceType,
-    mode: RequestMode,
-    credentials: RequestCredentials,
-    initiator: Option<String>,
-    referrer: Option<String>,
-    user_agent: String,
-    extra_headers: Vec<(String, String)>,
-    max_response_bytes: usize,
-}
-
-#[derive(Clone)]
-struct ResourceCacheEntry {
-    response: Response,
-    expires_at: Instant,
-}
-
-#[derive(Default)]
-struct ResourceCache {
-    entries: HashMap<ResourceCacheKey, ResourceCacheEntry>,
-    insertion_order: VecDeque<ResourceCacheKey>,
-    body_bytes: usize,
-}
-
-#[derive(Default)]
-struct ResourceLoaderState {
-    cache: ResourceCache,
-    shared_fetches: HashMap<ResourceCacheKey, SharedFetchSender>,
-}
-
-#[derive(Clone)]
-enum SharedFetchOutcome {
-    Cacheable(Response),
-    RetryUncoalesced,
-}
-
-type SharedFetchSender = watch::Sender<Option<SharedFetchOutcome>>;
-
-struct SharedFetchLeader<'a> {
-    loader: &'a std::sync::Mutex<ResourceLoaderState>,
-    key: ResourceCacheKey,
-    sender: SharedFetchSender,
-    finished: bool,
-}
-
-impl SharedFetchLeader<'_> {
-    fn finish(mut self, outcome: SharedFetchOutcome) {
-        self.loader.lock().unwrap().shared_fetches.remove(&self.key);
-        let _ = self.sender.send(Some(outcome));
-        self.finished = true;
-    }
-}
-
-impl Drop for SharedFetchLeader<'_> {
-    fn drop(&mut self) {
-        if self.finished {
-            return;
-        }
-        self.loader.lock().unwrap().shared_fetches.remove(&self.key);
-        let _ = self.sender.send(Some(SharedFetchOutcome::RetryUncoalesced));
-    }
-}
-
-impl ResourceCache {
-    fn get(&mut self, key: &ResourceCacheKey) -> Option<Response> {
-        let entry = self.entries.get(key)?;
-        if entry.expires_at <= Instant::now() {
-            let expired = self.entries.remove(key)?;
-            self.body_bytes = self.body_bytes.saturating_sub(expired.response.body.len());
-            return None;
-        }
-        Some(entry.response.clone())
-    }
-
-    fn insert(&mut self, key: ResourceCacheKey, response: Response, lifetime: Duration) {
-        let response_bytes = response.body.len();
-        if response_bytes > RESOURCE_CACHE_MAX_BYTES {
-            return;
-        }
-        if let Some(previous) = self.entries.remove(&key) {
-            self.body_bytes = self.body_bytes.saturating_sub(previous.response.body.len());
-            self.insertion_order.retain(|queued| queued != &key);
-        }
-        while self.entries.len() >= RESOURCE_CACHE_MAX_ENTRIES
-            || self.body_bytes.saturating_add(response_bytes) > RESOURCE_CACHE_MAX_BYTES
-        {
-            let Some(oldest) = self.insertion_order.pop_front() else {
-                break;
-            };
-            if let Some(entry) = self.entries.remove(&oldest) {
-                self.body_bytes = self.body_bytes.saturating_sub(entry.response.body.len());
-            }
-        }
-        self.body_bytes = self.body_bytes.saturating_add(response_bytes);
-        self.insertion_order.push_back(key.clone());
-        self.entries.insert(
-            key,
-            ResourceCacheEntry {
-                response,
-                expires_at: Instant::now() + lifetime,
-            },
-        );
-    }
-}
-
-fn response_cache_lifetime(response: &Response) -> Option<Duration> {
-    if !(200..300).contains(&response.status)
-        || !response.redirected_from.is_empty()
-        || response.header("set-cookie").is_some()
-        || response
-            .header("vary")
-            .is_some_and(|vary| vary.split(',').any(|name| name.trim() == "*"))
-    {
-        return None;
-    }
-    let cache_control = response.header("cache-control")?;
-    let mut max_age = None;
-    for directive in cache_control.split(',').map(str::trim) {
-        let lower = directive.to_ascii_lowercase();
-        if lower == "no-store" || lower == "no-cache" {
-            return None;
-        }
-        if let Some(value) = lower.strip_prefix("max-age=") {
-            max_age = value.trim_matches('"').parse::<u64>().ok();
-        }
-    }
-    max_age
-        .filter(|seconds| *seconds > 0)
-        .map(Duration::from_secs)
 }
 
 /// Derive the sec-ch-ua and sec-ch-ua-platform client-hint header values from a
@@ -1053,7 +921,7 @@ impl ObscuraHttpClient {
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
             timeout: Duration::from_secs(30),
             block_trackers: false,
-            resource_loader: std::sync::Mutex::new(ResourceLoaderState::default()),
+            resource_loader: ResourceLoader::default(),
             allow_private_network,
         }
     }
@@ -1171,45 +1039,18 @@ impl ObscuraHttpClient {
         body: &Option<Vec<u8>>,
         request: &ResourceRequest,
     ) -> Option<ResourceCacheKey> {
-        if *method != Method::GET
-            || body.is_some()
-            || request.resource_type == ResourceType::Document
-            || !matches!(url.scheme(), "http" | "https")
-            || self.interceptor.read().await.is_some()
-        {
+        if *method != Method::GET || body.is_some() || self.interceptor.read().await.is_some() {
             return None;
         }
-        let mut extra_headers = self
-            .extra_headers
-            .read()
-            .await
-            .iter()
-            .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
-            .collect::<Vec<_>>();
-        extra_headers.sort();
-        if extra_headers.iter().any(|(name, value)| {
-            name == "authorization"
-                || name == "cookie"
-                || (name == "cache-control"
-                    && (value.to_ascii_lowercase().contains("no-cache")
-                        || value.to_ascii_lowercase().contains("no-store")))
-        }) {
-            return None;
-        }
-        if request.sends_credentials_to(url) && !self.cookie_jar.get_cookie_header(url).is_empty() {
-            return None;
-        }
-        Some(ResourceCacheKey {
-            url: url.to_string(),
-            resource_type: request.resource_type,
-            mode: request.mode,
-            credentials: request.credentials,
-            initiator: request.initiator.as_ref().map(ToString::to_string),
-            referrer: request.referrer.as_ref().map(ToString::to_string),
-            user_agent: self.user_agent.read().await.clone(),
-            extra_headers,
-            max_response_bytes: request.max_response_bytes,
-        })
+        let has_credentials = request.sends_credentials_to(url)
+            && !self.cookie_jar.get_cookie_header(url).is_empty();
+        ResourceCacheKey::new(
+            url,
+            request,
+            self.user_agent.read().await.clone(),
+            &*self.extra_headers.read().await,
+            has_credentials,
+        )
     }
 
     async fn fetch_with_profile(
@@ -1229,37 +1070,16 @@ impl ObscuraHttpClient {
                 .await;
         };
 
-        enum Acquisition {
-            Cached(Response),
-            Follower(watch::Receiver<Option<SharedFetchOutcome>>),
-            Leader(SharedFetchSender),
-        }
-
-        // Cache lookup and leader election are one critical section.  Without
+        // Cache lookup and leader election are one critical section. Without
         // that atomicity a request can miss the cache, pause, and install a
         // second leader after the first request has already populated it.
-        let acquisition = {
-            let mut loader = self.resource_loader.lock().unwrap();
-            if let Some(response) = loader.cache.get(&cache_key) {
-                Acquisition::Cached(response)
-            } else if let Some(sender) = loader.shared_fetches.get(&cache_key) {
-                Acquisition::Follower(sender.subscribe())
-            } else {
-                let (sender, _receiver) = watch::channel(None);
-                loader
-                    .shared_fetches
-                    .insert(cache_key.clone(), sender.clone());
-                Acquisition::Leader(sender)
-            }
-        };
-
-        match acquisition {
-            Acquisition::Cached(response) => {
+        match self.resource_loader.acquire(cache_key) {
+            ResourceAcquisition::Cached(response) => {
                 self.fire_logical_resource_callbacks(callbacks, url, &request, &response)
                     .await;
                 Ok(response)
             }
-            Acquisition::Follower(mut receiver) => loop {
+            ResourceAcquisition::Follower(mut receiver) => loop {
                 let outcome = { receiver.borrow().clone() };
                 if let Some(outcome) = outcome {
                     break match outcome {
@@ -1294,16 +1114,9 @@ impl ObscuraHttpClient {
                         .await;
                 }
             },
-            Acquisition::Leader(sender) => {
-                // If this future is cancelled or panics while awaiting I/O,
-                // the guard removes the stale leader and wakes followers so
-                // they can retry instead of waiting forever.
-                let leader = SharedFetchLeader {
-                    loader: &self.resource_loader,
-                    key: cache_key.clone(),
-                    sender,
-                    finished: false,
-                };
+            ResourceAcquisition::Leader(leader) => {
+                // Dropping the leader after cancellation removes its slot and
+                // wakes followers so they can retry rather than wait forever.
                 let result = self
                     .fetch_with_profile_uncached(
                         initial_method,
@@ -1313,21 +1126,7 @@ impl ObscuraHttpClient {
                         request,
                     )
                     .await;
-                let shared_outcome = match &result {
-                    Ok(response) => match response_cache_lifetime(response) {
-                        Some(lifetime) => {
-                            self.resource_loader.lock().unwrap().cache.insert(
-                                cache_key,
-                                response.clone(),
-                                lifetime,
-                            );
-                            SharedFetchOutcome::Cacheable(response.clone())
-                        }
-                        None => SharedFetchOutcome::RetryUncoalesced,
-                    },
-                    Err(_) => SharedFetchOutcome::RetryUncoalesced,
-                };
-                leader.finish(shared_outcome);
+                leader.finish(result.as_ref().ok());
                 result
             }
         }
@@ -1400,7 +1199,7 @@ impl ObscuraHttpClient {
                 url: current_url.clone(),
                 method: method.to_string(),
                 headers: self.extra_headers.read().await.clone(),
-                resource_type: request.resource_type.clone(),
+                resource_type: request.resource_type,
             };
 
             if let Some(interceptor) = self.interceptor.read().await.as_ref() {
@@ -1566,11 +1365,16 @@ impl ObscuraHttpClient {
                 }
             }
 
-            let response_headers: HashMap<String, String> = resp
-                .headers()
-                .iter()
-                .map(|(k, v)| (k.as_str().to_lowercase(), v.to_str().unwrap_or("").to_string()))
-                .collect();
+            let mut response_headers = HashMap::new();
+            for name in resp.headers().keys() {
+                for value in resp.headers().get_all(name) {
+                    insert_response_header(
+                        &mut response_headers,
+                        name.as_str(),
+                        value.to_str().unwrap_or(""),
+                    );
+                }
+            }
 
             if status.is_redirection() {
                 if let Some(location) = resp.headers().get(reqwest::header::LOCATION) {
@@ -2115,14 +1919,7 @@ mod ssrf_tests {
         });
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
-                let follower_is_waiting = client
-                    .resource_loader
-                    .lock()
-                    .unwrap()
-                    .shared_fetches
-                    .values()
-                    .next()
-                    .is_some_and(|sender| sender.receiver_count() > 0);
+                let follower_is_waiting = client.resource_loader.has_waiting_follower();
                 if follower_is_waiting {
                     break;
                 }

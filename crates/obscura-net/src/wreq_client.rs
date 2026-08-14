@@ -17,6 +17,11 @@ use url::Url;
 #[cfg(feature = "stealth")]
 use crate::cookies::CookieJar;
 #[cfg(feature = "stealth")]
+use crate::resource_loader::{
+    ResourceAcquisition, ResourceCacheKey, ResourceLoader, SharedFetchOutcome,
+    insert_response_header,
+};
+#[cfg(feature = "stealth")]
 use crate::client::{
     CallbackRegistry, InFlightGuard, ObscuraNetError, RequestInfo, RequestMode,
     ResourceRequest, Response, cors_required, fetch_file_url, redirect_taints_origin,
@@ -143,6 +148,7 @@ pub struct StealthHttpClient {
     pub cookie_jar: Arc<CookieJar>,
     pub extra_headers: RwLock<HashMap<String, String>>,
     pub in_flight: Arc<std::sync::atomic::AtomicU32>,
+    resource_loader: ResourceLoader,
 }
 
 #[cfg(feature = "stealth")]
@@ -209,6 +215,7 @@ impl StealthHttpClient {
             cookie_jar,
             extra_headers: RwLock::new(HashMap::new()),
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            resource_loader: ResourceLoader::default(),
         }
     }
 
@@ -234,7 +241,100 @@ impl StealthHttpClient {
         self.fetch_with_profile(url, request, callbacks).await
     }
 
+    /// Bound the per-client resource cache. A zero limit disables retention;
+    /// in-flight requests are still coalesced when their responses are cacheable.
+    pub fn set_resource_cache_limits(&self, max_entries: usize, max_bytes: usize) {
+        self.resource_loader.set_limits(max_entries, max_bytes);
+    }
+
+    async fn resource_cache_key(
+        &self,
+        url: &Url,
+        request: &ResourceRequest,
+    ) -> Option<ResourceCacheKey> {
+        let has_credentials = request.sends_credentials_to(url)
+            && !self.cookie_jar.get_cookie_header(url).is_empty();
+        ResourceCacheKey::new(
+            url,
+            request,
+            STEALTH_USER_AGENT.to_owned(),
+            &*self.extra_headers.read().await,
+            has_credentials,
+        )
+    }
+
     async fn fetch_with_profile(
+        &self,
+        url: &Url,
+        request: ResourceRequest,
+        callbacks: Option<&CallbackRegistry>,
+    ) -> Result<Response, ObscuraNetError> {
+        let Some(cache_key) = self.resource_cache_key(url, &request).await else {
+            return self
+                .fetch_with_profile_uncached(url, request, callbacks)
+                .await;
+        };
+
+        match self.resource_loader.acquire(cache_key) {
+            ResourceAcquisition::Cached(response) => {
+                self.fire_logical_resource_callbacks(callbacks, url, &request, &response)
+                    .await;
+                Ok(response)
+            }
+            ResourceAcquisition::Follower(mut receiver) => loop {
+                let outcome = { receiver.borrow().clone() };
+                if let Some(outcome) = outcome {
+                    break match outcome {
+                        SharedFetchOutcome::Cacheable(response) => {
+                            self.fire_logical_resource_callbacks(
+                                callbacks, url, &request, &response,
+                            )
+                            .await;
+                            Ok(response)
+                        }
+                        SharedFetchOutcome::RetryUncoalesced => {
+                            self.fetch_with_profile_uncached(url, request, callbacks)
+                                .await
+                        }
+                    };
+                }
+                if receiver.changed().await.is_err() {
+                    break self
+                        .fetch_with_profile_uncached(url, request, callbacks)
+                        .await;
+                }
+            },
+            ResourceAcquisition::Leader(leader) => {
+                let result = self
+                    .fetch_with_profile_uncached(url, request, callbacks)
+                    .await;
+                leader.finish(result.as_ref().ok());
+                result
+            }
+        }
+    }
+
+    async fn fire_logical_resource_callbacks(
+        &self,
+        callbacks: Option<&CallbackRegistry>,
+        url: &Url,
+        request: &ResourceRequest,
+        response: &Response,
+    ) {
+        let Some(callbacks) = callbacks else {
+            return;
+        };
+        let request_info = RequestInfo {
+            url: url.clone(),
+            method: "GET".to_owned(),
+            headers: self.extra_headers.read().await.clone(),
+            resource_type: request.resource_type,
+        };
+        callbacks.fire_request(&request_info).await;
+        callbacks.fire_response(&request_info, response).await;
+    }
+
+    async fn fetch_with_profile_uncached(
         &self,
         url: &Url,
         request: ResourceRequest,
@@ -344,11 +444,16 @@ impl StealthHttpClient {
                 }
             }
 
-            let response_headers: HashMap<String, String> = resp
-                .headers()
-                .iter()
-                .map(|(k, v)| (k.as_str().to_lowercase(), v.to_str().unwrap_or("").to_string()))
-                .collect();
+            let mut response_headers = HashMap::new();
+            for name in resp.headers().keys() {
+                for value in resp.headers().get_all(name) {
+                    insert_response_header(
+                        &mut response_headers,
+                        name.as_str(),
+                        value.to_str().unwrap_or(""),
+                    );
+                }
+            }
 
             if status.is_redirection() {
                 if let Some(location) = resp.headers().get("location") {
@@ -447,11 +552,16 @@ impl StealthHttpClient {
                 }
             }
         }
-        let response_headers: HashMap<String, String> = resp
-            .headers()
-            .iter()
-            .map(|(k, v)| (k.as_str().to_lowercase(), v.to_str().unwrap_or("").to_string()))
-            .collect();
+        let mut response_headers = HashMap::new();
+        for name in resp.headers().keys() {
+            for value in resp.headers().get_all(name) {
+                insert_response_header(
+                    &mut response_headers,
+                    name.as_str(),
+                    value.to_str().unwrap_or(""),
+                );
+            }
+        }
         let resp_body = read_wreq_body_limited(resp, url, 64 * 1024 * 1024).await?;
         drop(in_flight);
 
@@ -481,13 +591,14 @@ impl StealthHttpClient {
 mod tests {
     use std::io::{Read, Write};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use url::Url;
 
-    use super::{StealthHttpClient, send_get_with_connection_reset_retry};
-    use crate::client::ObscuraNetError;
+    use super::{ResourceLoader, StealthHttpClient, send_get_with_connection_reset_retry};
+    use crate::client::{ObscuraNetError, ResourceRequest, ResourceType};
     use crate::cookies::CookieJar;
 
     const PLAIN_BODY: &str = "<!DOCTYPE html><html><body><p id=\"mark\">gzip ok</p></body></html>";
@@ -563,6 +674,7 @@ mod tests {
             cookie_jar: Arc::new(CookieJar::new()),
             extra_headers: tokio::sync::RwLock::new(std::collections::HashMap::new()),
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            resource_loader: ResourceLoader::default(),
         };
         let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
         let error = client
@@ -579,6 +691,97 @@ mod tests {
 
         assert!(matches!(error, ObscuraNetError::Network(_)));
         assert_eq!(server.join().unwrap(), 1);
+    }
+
+    async fn cacheable_script_fixture() -> (Url, std::net::SocketAddr, Arc<AtomicUsize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let server_requests = Arc::clone(&requests);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let requests = Arc::clone(&server_requests);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = stream.read(&mut buf).await;
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    let body = "globalThis.cachedScript = true;";
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nCache-Control: public, max-age=3600\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (
+            Url::parse("http://cache.test/app.js").unwrap(),
+            address,
+            requests,
+        )
+    }
+
+    fn cache_test_client(address: std::net::SocketAddr) -> StealthHttpClient {
+        StealthHttpClient {
+            client: wreq::Client::builder()
+                .resolve("cache.test", address)
+                .no_proxy()
+                .build()
+                .unwrap(),
+            cookie_jar: Arc::new(CookieJar::new()),
+            extra_headers: tokio::sync::RwLock::new(std::collections::HashMap::new()),
+            in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            resource_loader: ResourceLoader::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn stealth_cache_reuses_script_across_same_origin_pages() {
+        let (script_url, address, network_requests) = cacheable_script_fixture().await;
+        let client = cache_test_client(address);
+        let first_page = script_url.join("/page-one").unwrap();
+        let second_page = script_url.join("/page-two").unwrap();
+
+        let first = client
+            .fetch_resource_with_callbacks(
+                &script_url,
+                ResourceRequest::subresource(ResourceType::Script, &first_page),
+                None,
+            )
+            .await
+            .unwrap();
+        let second = client
+            .fetch_resource_with_callbacks(
+                &script_url,
+                ResourceRequest::subresource(ResourceType::Script, &second_page),
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(first.body, second.body);
+        assert_eq!(network_requests.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn zero_stealth_cache_limit_disables_response_retention() {
+        let (script_url, address, network_requests) = cacheable_script_fixture().await;
+        let client = cache_test_client(address);
+        client.set_resource_cache_limits(0, 0);
+        let page = script_url.join("/page").unwrap();
+        let request = ResourceRequest::subresource(ResourceType::Script, &page);
+
+        client
+            .fetch_resource_with_callbacks(&script_url, request.clone(), None)
+            .await
+            .unwrap();
+        client
+            .fetch_resource_with_callbacks(&script_url, request, None)
+            .await
+            .unwrap();
+
+        assert_eq!(network_requests.load(Ordering::SeqCst), 2);
     }
 
     /// Serve one `Content-Encoding: gzip` response on an ephemeral port.

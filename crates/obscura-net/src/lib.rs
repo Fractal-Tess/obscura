@@ -4,6 +4,7 @@ pub mod encoding;
 pub mod interceptor;
 pub mod robots;
 pub mod blocklist;
+mod resource_loader;
 #[cfg(feature = "stealth")]
 pub mod wreq_client;
 
