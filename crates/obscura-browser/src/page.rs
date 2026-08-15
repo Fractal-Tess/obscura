@@ -271,6 +271,7 @@ pub struct Page {
     pub author_active_content_observed: bool,
     response_bodies: std::collections::HashMap<String, StoredResponseBody>,
     response_body_order: std::collections::VecDeque<String>,
+    record_response_bodies: bool,
     network_event_counter: u32,
     pub intercept_enabled: bool,
     pub intercept_block_patterns: Vec<String>,
@@ -303,22 +304,22 @@ fn default_navigation_timeout() -> std::time::Duration {
 
 fn document_contains_author_active_content(dom: &DomTree) -> bool {
     dom.descendants(dom.document()).into_iter().any(|node_id| {
-        let Some(node) = dom.get_node(node_id) else {
-            return false;
-        };
-        let NodeData::Element { name, attrs, .. } = &node.data else {
-            return false;
-        };
-        name.local.as_ref().eq_ignore_ascii_case("script")
-            || attrs.iter().any(|attribute| {
-                attribute.name.prefix.is_none()
-                    && attribute
-                        .name
-                        .local
-                        .as_ref()
-                        .get(..2)
-                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("on"))
-            })
+        dom.with_node(node_id, |node| {
+            let NodeData::Element { name, attrs, .. } = &node.data else {
+                return false;
+            };
+            name.local.as_ref().eq_ignore_ascii_case("script")
+                || attrs.iter().any(|attribute| {
+                    attribute.name.prefix.is_none()
+                        && attribute
+                            .name
+                            .local
+                            .as_ref()
+                            .get(..2)
+                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("on"))
+                })
+        })
+        .unwrap_or(false)
     })
 }
 
@@ -934,6 +935,7 @@ impl Page {
             author_active_content_observed: false,
             response_bodies: std::collections::HashMap::new(),
             response_body_order: std::collections::VecDeque::new(),
+            record_response_bodies: true,
             network_event_counter: 0,
             intercept_enabled: false,
             intercept_block_patterns: Vec::new(),
@@ -1162,6 +1164,7 @@ impl Page {
         rt.set_http_client(self.http_client.clone());
         rt.set_callbacks(self.callbacks.clone());
         rt.set_blocked_urls(self.blocked_url_patterns.clone());
+        rt.set_response_body_recording(self.record_response_bodies);
         #[cfg(feature = "stealth")]
         if let Some(ref stealth) = self.stealth_client {
             rt.set_stealth_client(stealth.clone());
@@ -3477,6 +3480,18 @@ impl Page {
         }
     }
 
+    /// Configure whether response bodies are retained for later CDP retrieval.
+    /// Network metadata remains available when body recording is disabled.
+    pub fn set_response_body_recording(&mut self, enabled: bool) {
+        self.record_response_bodies = enabled;
+        if let Some(js) = &self.js {
+            js.set_response_body_recording(enabled);
+        }
+        if !enabled {
+            self.clear_response_bodies();
+        }
+    }
+
     pub fn release_object(&mut self, object_id: &str) {
         if let Some(js) = &mut self.js {
             js.release_object(object_id);
@@ -3553,6 +3568,9 @@ impl Page {
     }
 
     fn store_response_body(&mut self, request_id: String, body: &[u8], base64_encoded: bool) {
+        if !self.record_response_bodies {
+            return;
+        }
         let max_entries = response_body_entry_limit();
         let max_bytes = response_body_byte_limit();
         if max_entries == 0 || max_bytes == 0 || body.len() > max_bytes {
@@ -3894,6 +3912,25 @@ mod tests {
         assert!(document_contains_author_active_content(&parse_html(
             "<html><body onload=hydrate()></body></html>"
         )));
+    }
+
+    #[test]
+    fn disabled_body_recording_preserves_network_metadata() {
+        let context = std::sync::Arc::new(crate::BrowserContext::new("metadata-only".into()));
+        let mut page = super::Page::new("metadata-only".into(), context);
+        page.set_response_body_recording(false);
+        let request_id = page.record_network_event_inner(
+            "https://example.com/app.js",
+            "GET",
+            "Script",
+            200,
+            &std::collections::HashMap::new(),
+            4,
+        );
+        page.store_response_body(request_id.clone(), b"body", false);
+
+        assert_eq!(page.network_events.len(), 1);
+        assert!(page.get_response_body(&request_id).is_none());
     }
 
     #[test]

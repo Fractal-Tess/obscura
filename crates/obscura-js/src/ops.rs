@@ -130,6 +130,7 @@ pub struct ObscuraState {
     pub pending_binding_calls: Vec<(String, String)>,
     pub network_response_bodies: HashMap<String, StoredNetworkResponseBody>,
     pub network_response_body_order: VecDeque<String>,
+    pub record_response_bodies: bool,
     pub network_response_body_counter: u64,
     // Absolute URLs requested via JS fetch() / XHR (op_fetch_url), in request
     // order. Surfaced by `--dump assets` so resources pulled in by script, not
@@ -249,6 +250,7 @@ impl ObscuraState {
             pending_binding_calls: Vec::new(),
             network_response_bodies: HashMap::new(),
             network_response_body_order: VecDeque::new(),
+            record_response_bodies: true,
             network_response_body_counter: 0,
             fetched_urls: Vec::new(),
             js_network_events: Vec::new(),
@@ -2027,20 +2029,22 @@ fn record_js_network_response(
     let mut shared = shared.borrow_mut();
     shared.network_response_body_counter += 1;
     let request_id = format!("fetch-{}", shared.network_response_body_counter);
-    let max_entries = response_body_entry_limit();
-    let max_bytes = response_body_byte_limit();
-    if max_entries > 0 && max_bytes > 0 && response_body.len() <= max_bytes {
-        shared.network_response_bodies.insert(
-            request_id.clone(),
-            StoredNetworkResponseBody {
-                body: String::from_utf8_lossy(response_body).into_owned(),
-                base64_encoded: false,
-            },
-        );
-        shared.network_response_body_order.push_back(request_id.clone());
-        while shared.network_response_body_order.len() > max_entries {
-            if let Some(oldest) = shared.network_response_body_order.pop_front() {
-                shared.network_response_bodies.remove(&oldest);
+    if shared.record_response_bodies {
+        let max_entries = response_body_entry_limit();
+        let max_bytes = response_body_byte_limit();
+        if max_entries > 0 && max_bytes > 0 && response_body.len() <= max_bytes {
+            shared.network_response_bodies.insert(
+                request_id.clone(),
+                StoredNetworkResponseBody {
+                    body: String::from_utf8_lossy(response_body).into_owned(),
+                    base64_encoded: false,
+                },
+            );
+            shared.network_response_body_order.push_back(request_id.clone());
+            while shared.network_response_body_order.len() > max_entries {
+                if let Some(oldest) = shared.network_response_body_order.pop_front() {
+                    shared.network_response_bodies.remove(&oldest);
+                }
             }
         }
     }

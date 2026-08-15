@@ -503,6 +503,15 @@ impl ObscuraJsRuntime {
         state.network_response_body_order.clear();
     }
 
+    pub fn set_response_body_recording(&self, enabled: bool) {
+        let mut state = self.state.borrow_mut();
+        state.record_response_bodies = enabled;
+        if !enabled {
+            state.network_response_bodies.clear();
+            state.network_response_body_order.clear();
+        }
+    }
+
     /// Wire up the interception channel without enabling interception.
     /// Use set_intercept_enabled separately. The two were entangled before
     /// and every navigation auto-enabled interception, which made
