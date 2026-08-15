@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use obscura_dom::{parse_html, DomTree};
+use obscura_dom::{parse_html, DomTree, NodeData};
 use obscura_js::runtime::ObscuraJsRuntime;
 use obscura_net::{
     CallbackRegistry, ObscuraHttpClient, ObscuraNetError, RequestCallback, ResourceRequest,
@@ -265,6 +265,10 @@ pub struct Page {
     pub history: Vec<String>,
     pub history_index: usize,
     pub network_events: Vec<NetworkEvent>,
+    /// Whether any document loaded by this page contained author-controlled
+    /// JavaScript or an inline event handler. This is monotonic for the page so
+    /// a script-triggered navigation cannot erase evidence of active content.
+    pub author_active_content_observed: bool,
     response_bodies: std::collections::HashMap<String, StoredResponseBody>,
     response_body_order: std::collections::VecDeque<String>,
     network_event_counter: u32,
@@ -295,6 +299,27 @@ const DEFAULT_NAVIGATION_TIMEOUT_MS: u64 = 30_000;
 
 fn default_navigation_timeout() -> std::time::Duration {
     navigation_timeout_from_env_value(std::env::var("OBSCURA_NAV_TIMEOUT_MS").ok().as_deref())
+}
+
+fn document_contains_author_active_content(dom: &DomTree) -> bool {
+    dom.descendants(dom.document()).into_iter().any(|node_id| {
+        let Some(node) = dom.get_node(node_id) else {
+            return false;
+        };
+        let NodeData::Element { name, attrs, .. } = &node.data else {
+            return false;
+        };
+        name.local.as_ref().eq_ignore_ascii_case("script")
+            || attrs.iter().any(|attribute| {
+                attribute.name.prefix.is_none()
+                    && attribute
+                        .name
+                        .local
+                        .as_ref()
+                        .get(..2)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("on"))
+            })
+    })
 }
 
 fn navigation_timeout_from_env_value(value: Option<&str>) -> std::time::Duration {
@@ -906,6 +931,7 @@ impl Page {
             history: Vec::new(),
             history_index: 0,
             network_events: Vec::new(),
+            author_active_content_observed: false,
             response_bodies: std::collections::HashMap::new(),
             response_body_order: std::collections::VecDeque::new(),
             network_event_counter: 0,
@@ -2645,6 +2671,7 @@ impl Page {
             obscura_net::decode_response_with_name(&response.body, response.content_type());
         self.encoding = encoding_name.to_string();
         let dom = parse_html(&body_text);
+        self.author_active_content_observed |= document_contains_author_active_content(&dom);
 
         self.title = dom
             .query_selector("title")
@@ -3833,9 +3860,10 @@ fn url_matches_cdp_pattern(pattern: &str, url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::{
-        css_resource_urls, linked_stylesheet_requests, materialize_linked_stylesheet_script,
-        materialize_stylesheet_graph, navigation_referrer, navigation_timeout_from_env_value,
-        parse_import_url, rebase_css_urls, script_response_is_executable, split_css_imports,
+        css_resource_urls, document_contains_author_active_content, linked_stylesheet_requests,
+        materialize_linked_stylesheet_script, materialize_stylesheet_graph, navigation_referrer,
+        navigation_timeout_from_env_value, parse_import_url, rebase_css_urls,
+        script_response_is_executable, split_css_imports,
         truncate_on_char_boundary, url_matches_cdp_pattern, LoadedStylesheet, StylesheetImport,
     };
     #[cfg(feature = "render")]
@@ -3853,6 +3881,19 @@ mod tests {
             navigation_timeout_from_env_value(Some("not-a-timeout")),
             std::time::Duration::from_secs(30)
         );
+    }
+
+    #[test]
+    fn active_content_detection_is_conservative() {
+        assert!(!document_contains_author_active_content(&parse_html(
+            "<html><body><main>Static</main></body></html>"
+        )));
+        assert!(document_contains_author_active_content(&parse_html(
+            "<html><body><script type=module src=app.js></script></body></html>"
+        )));
+        assert!(document_contains_author_active_content(&parse_html(
+            "<html><body onload=hydrate()></body></html>"
+        )));
     }
 
     #[test]

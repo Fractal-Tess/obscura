@@ -313,21 +313,25 @@ fn response_cache_lifetime(response: &Response) -> Option<Duration> {
     let cache_control = response.header("cache-control")?;
     let mut is_public = false;
     let mut max_age = None;
+    let mut shared_max_age = None;
     for directive in cache_control.split(',').map(str::trim) {
         let lower = directive.to_ascii_lowercase();
-        if lower == "no-store" || lower == "no-cache" {
+        if matches!(lower.as_str(), "no-store" | "no-cache" | "private") {
             return None;
         }
         if lower == "public" {
             is_public = true;
         }
-        if let Some(value) = lower.strip_prefix("max-age=") {
+        if let Some(value) = lower.strip_prefix("s-maxage=") {
+            shared_max_age = value.trim_matches('"').parse::<u64>().ok();
+        } else if let Some(value) = lower.strip_prefix("max-age=") {
             max_age = value.trim_matches('"').parse::<u64>().ok();
         }
     }
     if !is_public {
         return None;
     }
+    let max_age = shared_max_age.or(max_age);
     let age = response
         .header("age")
         .and_then(|value| value.trim().parse::<u64>().ok())
@@ -402,6 +406,23 @@ mod tests {
         };
 
         assert!(response_cache_lifetime(&response).is_none());
+    }
+
+    #[test]
+    fn restrictive_shared_directives_override_public_freshness() {
+        for cache_control in [
+            "public, private, max-age=3600",
+            "public, max-age=3600, s-maxage=0",
+        ] {
+            let response = Response {
+                url: Url::parse("https://example.com/app.js").unwrap(),
+                status: 200,
+                headers: HashMap::from([("cache-control".into(), cache_control.into())]),
+                body: Vec::new(),
+                redirected_from: Vec::new(),
+            };
+            assert!(response_cache_lifetime(&response).is_none());
+        }
     }
 
     #[test]
