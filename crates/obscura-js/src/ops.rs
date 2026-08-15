@@ -1977,6 +1977,94 @@ fn cors_response_allows(
     }
 }
 
+async fn ordinary_preflight_headers(
+    client: &reqwest::Client,
+    url: &str,
+    page_origin: &str,
+    method: &str,
+    custom_headers: &HashMap<String, String>,
+) -> Result<HashMap<String, String>, deno_error::JsErrorBox> {
+    let response = client
+        .request(reqwest::Method::OPTIONS, url)
+        .timeout(fetch_timeout())
+        .header("Origin", page_origin)
+        .header("Access-Control-Request-Method", method)
+        .header(
+            "Access-Control-Request-Headers",
+            custom_headers
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", "),
+        )
+        .send()
+        .await
+        .map_err(|error| {
+            deno_error::JsErrorBox::generic(format!("CORS preflight failed: {error}"))
+        })?;
+    Ok(response
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_ascii_lowercase(),
+                value.to_str().unwrap_or("").to_owned(),
+            )
+        })
+        .collect())
+}
+
+fn record_js_network_response(
+    state: &Rc<RefCell<OpState>>,
+    url: &str,
+    method: &str,
+    status: u16,
+    response_headers: &HashMap<String, String>,
+    response_body: &[u8],
+) -> String {
+    let state_borrow = state.borrow();
+    let shared = state_borrow.borrow::<SharedState>().clone();
+    let mut shared = shared.borrow_mut();
+    shared.network_response_body_counter += 1;
+    let request_id = format!("fetch-{}", shared.network_response_body_counter);
+    let max_entries = response_body_entry_limit();
+    let max_bytes = response_body_byte_limit();
+    if max_entries > 0 && max_bytes > 0 && response_body.len() <= max_bytes {
+        shared.network_response_bodies.insert(
+            request_id.clone(),
+            StoredNetworkResponseBody {
+                body: String::from_utf8_lossy(response_body).into_owned(),
+                base64_encoded: false,
+            },
+        );
+        shared.network_response_body_order.push_back(request_id.clone());
+        while shared.network_response_body_order.len() > max_entries {
+            if let Some(oldest) = shared.network_response_body_order.pop_front() {
+                shared.network_response_bodies.remove(&oldest);
+            }
+        }
+    }
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs_f64();
+    shared.js_network_events.push(JsNetworkEvent {
+        request_id: request_id.clone(),
+        url: url.to_owned(),
+        method: method.to_owned(),
+        status,
+        response_headers: response_headers.clone(),
+        body_size: response_body.len(),
+        timestamp,
+    });
+    const MAX_JS_NETWORK_EVENTS: usize = 4096;
+    if shared.js_network_events.len() > MAX_JS_NETWORK_EVENTS {
+        let overflow = shared.js_network_events.len() - MAX_JS_NETWORK_EVENTS;
+        shared.js_network_events.drain(0..overflow);
+    }
+    request_id
+}
+
 #[op2(async)]
 #[string]
 async fn op_fetch_url(
@@ -2191,6 +2279,14 @@ async fn op_fetch_url(
     let custom_headers: std::collections::HashMap<String, String> =
         override_headers.unwrap_or_else(|| serde_json::from_str(&headers_json).unwrap_or_default());
 
+    #[cfg(feature = "stealth")]
+    let stealth = {
+        let state_borrow = state.borrow();
+        let shared = state_borrow.borrow::<SharedState>().clone();
+        let client = shared.borrow().stealth_client.clone();
+        client
+    };
+
     // Passive request observation (non-blocking). Fires for every request that
     // reaches the network (Fulfill/Fail from the interception channel short-
     // circuit earlier). on_request/on_response previously fired only for
@@ -2223,35 +2319,49 @@ async fn op_fetch_url(
             }));
 
     if needs_preflight {
-        let preflight = client
-            .request(reqwest::Method::OPTIONS, &url)
-            .timeout(fetch_timeout())
-            .header("Origin", &page_origin)
-            .header("Access-Control-Request-Method", method.as_str())
-            .header(
-                "Access-Control-Request-Headers",
-                custom_headers
-                    .keys()
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(", "),
-            )
-            .send()
-            .await
-            .map_err(|e| {
-                deno_error::JsErrorBox::generic(format!("CORS preflight failed: {}", e))
+        #[cfg(feature = "stealth")]
+        let preflight_headers = if let Some(stealth) = stealth.as_ref() {
+            let parsed_url = url::Url::parse(&url).map_err(|error| {
+                deno_error::JsErrorBox::generic(format!("invalid CORS preflight URL: {error}"))
             })?;
+            let headers = HashMap::from([
+                ("origin".to_owned(), page_origin.clone()),
+                ("access-control-request-method".to_owned(), method.clone()),
+                (
+                    "access-control-request-headers".to_owned(),
+                    custom_headers
+                        .keys()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                ),
+            ]);
+            tokio::time::timeout(
+                fetch_timeout(),
+                stealth.send_single("OPTIONS", &parsed_url, &headers, "", false, false),
+            )
+            .await
+            .map_err(|_| deno_error::JsErrorBox::generic("stealth CORS preflight timed out"))?
+            .map_err(|error| {
+                deno_error::JsErrorBox::generic(format!("stealth CORS preflight failed: {error}"))
+            })?
+            .headers
+        } else {
+            ordinary_preflight_headers(&client, &url, &page_origin, &method, &custom_headers)
+                .await?
+        };
+        #[cfg(not(feature = "stealth"))]
+        let preflight_headers =
+            ordinary_preflight_headers(&client, &url, &page_origin, &method, &custom_headers)
+                .await?;
 
-        let allowed_origin = preflight
-            .headers()
+        let allowed_origin = preflight_headers
             .get("access-control-allow-origin")
-            .and_then(|v| v.to_str().ok())
+            .map(String::as_str)
             .unwrap_or("");
-
-        let allow_credentials = preflight
-            .headers()
+        let allow_credentials = preflight_headers
             .get("access-control-allow-credentials")
-            .and_then(|v| v.to_str().ok())
+            .map(String::as_str)
             .unwrap_or("");
         if !cors_response_allows(credentials, &page_origin, allowed_origin, allow_credentials) {
             return Err(deno_error::JsErrorBox::generic(format!(
@@ -2261,19 +2371,14 @@ async fn op_fetch_url(
         }
     }
 
-    // Stealth mode: route scripted requests through wreq after the CORS
-    // preflight. stealth_fetch_all applies the credentials decision to each
-    // redirect hop without losing the Chrome TLS/client-hint transport.
+    // Stealth mode: route scripted requests and their CORS preflights through
+    // wreq. stealth_fetch_all applies the credentials decision to each redirect
+    // hop without losing the Chrome TLS/client-hint transport.
     #[cfg(feature = "stealth")]
     {
-        let stealth = {
-            let st = state.borrow();
-            let gs = st.borrow::<SharedState>().clone();
-            let client = gs.borrow().stealth_client.clone();
-            client
-        };
         if let Some(stealth) = stealth {
             return stealth_fetch_all(
+                Rc::clone(&state),
                 stealth,
                 url.clone(),
                 req_method.as_str().to_string(),
@@ -2488,53 +2593,8 @@ async fn op_fetch_url(
             cbs.fire_response(&info, &resp).await;
         }
     }
-    let response_request_id = {
-        let state_borrow = state.borrow();
-        let gs = state_borrow.borrow::<SharedState>().clone();
-        let mut gs = gs.borrow_mut();
-        gs.network_response_body_counter += 1;
-        let request_id = format!("fetch-{}", gs.network_response_body_counter);
-        let max_entries = response_body_entry_limit();
-        let max_bytes = response_body_byte_limit();
-        if max_entries > 0 && max_bytes > 0 && resp_bytes.len() <= max_bytes {
-            gs.network_response_bodies.insert(
-                request_id.clone(),
-                StoredNetworkResponseBody {
-                    body: resp_body.clone(),
-                    base64_encoded: false,
-                },
-            );
-            gs.network_response_body_order.push_back(request_id.clone());
-            while gs.network_response_body_order.len() > max_entries {
-                if let Some(oldest) = gs.network_response_body_order.pop_front() {
-                    gs.network_response_bodies.remove(&oldest);
-                }
-            }
-        }
-        // Record a network event so the CDP layer emits requestWillBeSent /
-        // responseReceived for this script-initiated request (#406). Keyed by
-        // the same fetch-{N} id as the stored body so Network.getResponseBody
-        // resolves. Capped to keep a long-lived page from growing unbounded.
-        let timestamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs_f64();
-        gs.js_network_events.push(JsNetworkEvent {
-            request_id: request_id.clone(),
-            url: url.clone(),
-            method: method.clone(),
-            status,
-            response_headers: resp_headers.clone(),
-            body_size: resp_bytes.len(),
-            timestamp,
-        });
-        const MAX_JS_NETWORK_EVENTS: usize = 4096;
-        if gs.js_network_events.len() > MAX_JS_NETWORK_EVENTS {
-            let overflow = gs.js_network_events.len() - MAX_JS_NETWORK_EVENTS;
-            gs.js_network_events.drain(0..overflow);
-        }
-        request_id
-    };
+    let response_request_id =
+        record_js_network_response(&state, &url, &method, status, &resp_headers, &resp_bytes);
 
     tracing::debug!(
         "op_fetch_url completed: {} {} ({} bytes)",
@@ -2576,10 +2636,11 @@ fn fetch_response(
 /// and CORS semantics but sends every hop through the wreq stealth client so
 /// the request carries the Chrome TLS fingerprint and client hints. Cookie
 /// handling lives inside StealthHttpClient::send_single, which shares the
-/// context jar. Response bodies are not mirrored into the CDP
-/// Network.getResponseBody buffer here; that is a follow-up for stealth fetches.
+/// context jar. Successful responses are mirrored into the page's bounded CDP
+/// event/body buffers just like ordinary scripted requests.
 #[cfg(feature = "stealth")]
 async fn stealth_fetch_all(
+    state: Rc<RefCell<OpState>>,
     stealth: Arc<StealthHttpClient>,
     url: String,
     method: String,
@@ -2592,7 +2653,7 @@ async fn stealth_fetch_all(
     allow_private_network: bool,
 ) -> Result<String, deno_error::JsErrorBox> {
     let mut current_url = url.clone();
-    let mut current_method = method;
+    let mut current_method = method.clone();
     let mut current_body = body;
     let mut redirects_followed: usize = 0;
 
@@ -2712,11 +2773,14 @@ async fn stealth_fetch_all(
             cbs.fire_response(&info, &resp).await;
         }
     }
+    let response_request_id =
+        record_js_network_response(&state, &url, &method, status, &resp_headers, &resp_bytes);
 
     Ok(serde_json::json!({
         "status": status,
         "body": resp_body,
         "bodyBase64": resp_body_base64,
+        "requestId": response_request_id,
         "url": url,
         "headers": resp_headers,
     })

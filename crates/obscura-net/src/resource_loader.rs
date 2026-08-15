@@ -86,6 +86,7 @@ impl ResourceCacheKey {
 #[derive(Clone)]
 struct ResourceCacheEntry {
     response: Response,
+    stored_at: Instant,
     expires_at: Instant,
 }
 
@@ -230,12 +231,26 @@ impl ResourceCache {
             self.insertion_order.retain(|queued| queued != key);
             return None;
         }
-        Some(entry.response.clone())
+        let mut response = entry.response.clone();
+        let resident = entry.stored_at.elapsed();
+        let resident_age = resident
+            .as_secs()
+            .saturating_add(u64::from(resident.subsec_nanos() > 0));
+        let origin_age = response
+            .header("age")
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        response.headers.insert(
+            "age".to_owned(),
+            origin_age.saturating_add(resident_age).to_string(),
+        );
+        Some(response)
     }
 
     fn insert(&mut self, key: ResourceCacheKey, response: Response, lifetime: Duration) {
         let response_bytes = response.body.len();
-        let Some(expires_at) = Instant::now().checked_add(lifetime.min(MAX_CACHE_TTL)) else {
+        let stored_at = Instant::now();
+        let Some(expires_at) = stored_at.checked_add(lifetime.min(MAX_CACHE_TTL)) else {
             return;
         };
         if self.max_entries == 0
@@ -264,6 +279,7 @@ impl ResourceCache {
             key,
             ResourceCacheEntry {
                 response,
+                stored_at,
                 expires_at,
             },
         );
@@ -418,6 +434,35 @@ mod tests {
             response_cache_lifetime(&response),
             Some(Duration::from_secs(20))
         );
+    }
+
+    #[test]
+    fn cache_hits_report_resident_age() {
+        let key = ResourceCacheKey::new(
+            &Url::parse("https://example.com/app.js").unwrap(),
+            &script_request("https://example.com/page"),
+            "test-agent".into(),
+            &HashMap::new(),
+            false,
+        )
+        .unwrap();
+        let response = Response {
+            url: Url::parse("https://example.com/app.js").unwrap(),
+            status: 200,
+            headers: HashMap::from([
+                ("cache-control".into(), "public, max-age=60".into()),
+                ("age".into(), "4".into()),
+            ]),
+            body: Vec::new(),
+            redirected_from: Vec::new(),
+        };
+        let mut cache = ResourceCache::default();
+        cache.insert(key.clone(), response, Duration::from_secs(56));
+        cache.entries.get_mut(&key).unwrap().stored_at -= Duration::from_secs(10);
+
+        let cached = cache.get(&key).unwrap();
+        let age = cached.header("age").unwrap().parse::<u64>().unwrap();
+        assert!((14..=15).contains(&age));
     }
 
     #[test]

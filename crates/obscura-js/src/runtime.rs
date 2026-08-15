@@ -5349,6 +5349,84 @@ mod tests {
         (rt, accepted_rx)
     }
 
+    #[cfg(feature = "stealth")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn stealth_preflight_and_fetch_share_transport_and_record_response() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (requests_tx, requests_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for index in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0u8; 4096];
+                let read = stream.read(&mut request).unwrap();
+                requests.push(String::from_utf8_lossy(&request[..read]).into_owned());
+                let body = if index == 0 { "" } else { "hydrated" };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: http://example.test\r\nAccess-Control-Allow-Methods: PUT\r\nAccess-Control-Allow-Headers: x-scorch-test\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+            requests_tx.send(requests).unwrap();
+        });
+
+        let jar = std::sync::Arc::new(obscura_net::CookieJar::new());
+        let mut rt = ObscuraJsRuntime::new();
+        rt.set_dom(parse_html("<html><body></body></html>"));
+        rt.set_url("http://example.test/page");
+        // If the preflight falls back to the ordinary transport it hits this
+        // dead proxy and the test cannot hydrate. The stealth client is direct.
+        rt.set_http_client(std::sync::Arc::new(
+            obscura_net::ObscuraHttpClient::with_full_options(
+                std::sync::Arc::clone(&jar),
+                Some("http://127.0.0.1:9"),
+                true,
+            ),
+        ));
+        rt.set_stealth_client(std::sync::Arc::new(
+            obscura_net::StealthHttpClient::new(jar),
+        ));
+        rt.run_page_init();
+        rt.execute_script(
+            "stealth-preflight",
+            &format!(
+                "fetch('http://{address}/data', {{ method: 'PUT', headers: {{ 'x-scorch-test': '1' }} }})\
+                    .then(response => response.text())\
+                    .then(text => document.body.setAttribute('data-ready', text));"
+            ),
+        )
+        .unwrap();
+        rt.run_event_loop_until_quiescent(2_000, 100)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            rt.evaluate("document.body.getAttribute('data-ready')")
+                .unwrap(),
+            serde_json::json!("hydrated")
+        );
+        let requests = requests_rx
+            .recv_timeout(std::time::Duration::from_millis(100))
+            .unwrap();
+        assert!(requests[0].starts_with("OPTIONS /data "));
+        assert!(requests[1].starts_with("PUT /data "));
+        let events = rt.take_js_network_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].status, 200);
+        assert_eq!(
+            events[0]
+                .response_headers
+                .get("cache-control")
+                .map(String::as_str),
+            Some("no-store")
+        );
+        assert_eq!(events[0].body_size, "hydrated".len());
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn quiescent_event_loop_allows_fetch_hydration_within_network_grace() {
         let (mut rt, accepted) =
