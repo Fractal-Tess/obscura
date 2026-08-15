@@ -2253,6 +2253,55 @@ impl Page {
         method: &str,
         body: &str,
     ) -> Result<(), PageError> {
+        self.navigate_with_initial_response(url_str, wait_until, method, body, None)
+            .await
+    }
+
+    /// Navigate using a main-document response the caller has already fetched.
+    ///
+    /// The response replaces only the first network request. Subresources and
+    /// script-triggered navigations still use the page transport. This is a
+    /// trusted-embedder API: the caller must validate the response URL and body
+    /// with its own network policy before handing them to the page. Callers must
+    /// apply any cookies from the original response to the context beforehand;
+    /// [`Response`] intentionally stores headers in a single-value map and
+    /// therefore cannot preserve multiple `Set-Cookie` fields.
+    pub async fn navigate_from_response(
+        &mut self,
+        mut response: Response,
+    ) -> Result<(), PageError> {
+        if !matches!(response.url.scheme(), "http" | "https") {
+            return Err(PageError::InvalidUrl(format!(
+                "pre-fetched navigation requires HTTP(S), got {}",
+                response.url.scheme()
+            )));
+        }
+        let body_limit = ResourceRequest::navigation().max_response_bytes;
+        if response.body.len() > body_limit {
+            return Err(PageError::NetworkError(format!(
+                "main document exceeded {body_limit} byte limit"
+            )));
+        }
+        response.headers = normalize_response_headers(response.headers);
+        let url = response.url.to_string();
+        self.navigate_with_initial_response(
+            &url,
+            crate::lifecycle::WaitUntil::Load,
+            "GET",
+            "",
+            Some(response),
+        )
+        .await
+    }
+
+    async fn navigate_with_initial_response(
+        &mut self,
+        url_str: &str,
+        wait_until: crate::lifecycle::WaitUntil,
+        method: &str,
+        body: &str,
+        initial_response: Option<Response>,
+    ) -> Result<(), PageError> {
         // Hard ceiling on a single end-to-end navigation. Without this a slow
         // primary fetch or a runaway settle loop can hold the V8 lock for
         // arbitrarily long (we've measured 60+ seconds on JS-heavy news
@@ -2267,7 +2316,14 @@ impl Page {
 
         let result = match tokio::time::timeout(
             nav_timeout,
-            self.navigate_with_wait_post_inner(url_str, wait_until, method, body, ""),
+            self.navigate_with_wait_post_inner(
+                url_str,
+                wait_until,
+                method,
+                body,
+                "",
+                initial_response,
+            ),
         )
         .await
         {
@@ -2399,11 +2455,13 @@ impl Page {
         method: &str,
         body: &str,
         initial_referrer: &str,
+        initial_response: Option<Response>,
     ) -> Result<(), PageError> {
         let mut current_url = url_str.to_string();
         let mut current_method = method.to_string();
         let mut current_body = body.to_string();
         let mut document_referrer = initial_referrer.to_string();
+        let mut initial_response = initial_response;
         const REDIRECT_LIMIT: usize = 10;
         for chain in 0..REDIRECT_LIMIT {
             self.navigate_single(
@@ -2412,6 +2470,7 @@ impl Page {
                 &current_method,
                 &current_body,
                 &document_referrer,
+                initial_response.take(),
             )
             .await?;
             if let Some((next_url, next_method, next_body)) = self.take_pending_navigation() {
@@ -2468,6 +2527,7 @@ impl Page {
         method: &str,
         body: &str,
         referrer: &str,
+        initial_response: Option<Response>,
     ) -> Result<(), PageError> {
         let url = Url::parse(url_str).map_err(|e| PageError::InvalidUrl(e.to_string()))?;
 
@@ -2526,7 +2586,9 @@ impl Page {
             return Ok(());
         }
 
-        let response = if url.scheme() == "data" {
+        let response = if let Some(response) = initial_response {
+            Ok(response)
+        } else if url.scheme() == "data" {
             let content_type = url_str
                 .strip_prefix("data:")
                 .and_then(|s| s.split(',').next())
@@ -3692,6 +3754,7 @@ impl Page {
                     &method,
                     &body,
                     &source_url,
+                    None,
                 ),
             )
             .await
@@ -3723,6 +3786,17 @@ impl Page {
             js.set_intercept_enabled(enabled);
         }
     }
+}
+
+fn normalize_response_headers(
+    headers: std::collections::HashMap<String, String>,
+) -> std::collections::HashMap<String, String> {
+    let mut headers = headers.into_iter().collect::<Vec<_>>();
+    headers.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+    headers
+        .into_iter()
+        .map(|(name, value)| (name.to_ascii_lowercase(), value))
+        .collect()
 }
 
 fn script_response_is_executable(status: u16) -> bool {
@@ -3787,6 +3861,119 @@ mod tests {
             navigation_timeout_from_env_value(Some("42000")),
             std::time::Duration::from_secs(42)
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn navigate_from_response_skips_document_fetch_and_runs_page_pipeline() {
+        let context = std::sync::Arc::new(crate::BrowserContext::new("seeded-nav".to_string()));
+        let mut page = super::Page::new("seeded-nav".to_string(), context);
+        let url = url::Url::parse("https://seeded.example/app").unwrap();
+        let response = obscura_net::Response {
+            url: url.clone(),
+            status: 200,
+            headers: std::collections::HashMap::from([
+                (
+                    "Content-Type".to_string(),
+                    "text/html; charset=utf-8".to_string(),
+                ),
+                ("ETag".to_string(), "seed-v1".to_string()),
+            ]),
+            body: br#"<!doctype html><html><head><title>before</title></head><body><script>document.title = 'seeded'; document.body.setAttribute('data-ran', 'yes');</script></body></html>"#.to_vec(),
+            redirected_from: Vec::new(),
+        };
+
+        page.navigate_from_response(response).await.unwrap();
+
+        assert_eq!(page.url.as_ref(), Some(&url));
+        assert_eq!(page.title, "seeded");
+        assert_eq!(page.history, vec![url.to_string()]);
+        let document = page
+            .network_events
+            .iter()
+            .find(|event| event.resource_type == "Document")
+            .unwrap();
+        assert_eq!(document.status, 200);
+        assert_eq!(document.response_headers.get("etag").unwrap(), "seed-v1");
+        let html = page
+            .evaluate("document.documentElement.outerHTML")
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(html.contains("data-ran=\"yes\""));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn navigate_from_response_fetches_subresources_normally() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (request_tx, request_rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 2048];
+            let length = stream.read(&mut request).unwrap();
+            let request = String::from_utf8_lossy(&request[..length]);
+            request_tx
+                .send(request.lines().next().unwrap_or_default().to_string())
+                .unwrap();
+            let body = b"document.title = 'external-ran';";
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/javascript\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(body).unwrap();
+        });
+        let context = std::sync::Arc::new(crate::BrowserContext::with_storage_and_network(
+            "seeded-subresource".to_string(),
+            None,
+            false,
+            None,
+            None,
+            true,
+        ));
+        let mut page = super::Page::new("seeded-subresource".to_string(), context);
+        let url = url::Url::parse(&format!("http://{address}/page")).unwrap();
+        let response = obscura_net::Response {
+            url,
+            status: 200,
+            headers: std::collections::HashMap::from([(
+                "content-type".to_string(),
+                "text/html".to_string(),
+            )]),
+            body: b"<html><head><title>before</title><script src=\"/app.js\"></script></head></html>".to_vec(),
+            redirected_from: Vec::new(),
+        };
+
+        page.navigate_from_response(response).await.unwrap();
+
+        assert_eq!(page.title, "external-ran");
+        assert!(
+            request_rx
+                .recv_timeout(std::time::Duration::from_secs(1))
+                .unwrap()
+                .starts_with("GET /app.js ")
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn navigate_from_response_rejects_non_http_origins() {
+        let context = std::sync::Arc::new(crate::BrowserContext::new("seeded-nav".to_string()));
+        let mut page = super::Page::new("seeded-nav".to_string(), context);
+        let response = obscura_net::Response {
+            url: url::Url::parse("file:///tmp/untrusted.html").unwrap(),
+            status: 200,
+            headers: std::collections::HashMap::new(),
+            body: b"<html></html>".to_vec(),
+            redirected_from: Vec::new(),
+        };
+
+        let error = page.navigate_from_response(response).await.unwrap_err();
+
+        assert!(matches!(error, super::PageError::InvalidUrl(_)));
+        assert!(page.url.is_none());
     }
 
     #[test]

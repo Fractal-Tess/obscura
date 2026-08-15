@@ -8,6 +8,7 @@ pub mod profiles;
 pub use context::BrowserContext;
 pub use lifecycle::{LifecycleState, WaitUntil};
 pub use obscura_js::HTML_TO_MARKDOWN_JS;
+pub use obscura_net::Response;
 #[cfg(feature = "render")]
 pub use obscura_js::{
     validate_capture_region, AnimationSample, AnimationSampleMode, AnimationSampleTime,
@@ -22,4 +23,4 @@ pub use obscura_js::ops::{InterceptResolution, InterceptedRequest};
 // `Page::stealth_client` is a public field, so its type has to be nameable by
 // crates that depend on obscura-browser without also depending on obscura-net.
 #[cfg(feature = "stealth")]
-pub use obscura_net::StealthHttpClient;
+pub use obscura_net::{STEALTH_USER_AGENT, StealthHttpClient};
