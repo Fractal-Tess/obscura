@@ -26082,6 +26082,11 @@ mod tests {
                 if configured == 2 {
                     client.extra_headers.write().await.insert("User-Agent".into(), "HeaderBrowser/2.0".into());
                 }
+                // A preflight that fell back to the plain client would hit
+                // this dead proxy instead of the fixture.
+                rt.set_http_client(std::sync::Arc::new(obscura_net::ObscuraHttpClient::with_full_options(
+                    client.cookie_jar.clone(), Some("http://127.0.0.1:9"), true,
+                )));
                 rt.set_stealth_client(std::sync::Arc::new(client));
             }
             let result = rt.call_function_on_for_cdp(&format!(r#"async () => {{
