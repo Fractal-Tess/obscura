@@ -8,6 +8,8 @@ pub mod robots;
 pub mod blocklist;
 pub mod stealth_platform;
 #[cfg(feature = "stealth")]
+mod resource_loader;
+#[cfg(feature = "stealth")]
 pub mod wreq_client;
 
 pub use client::{

@@ -31,6 +31,10 @@ use crate::client::{
 };
 #[cfg(feature = "stealth")]
 use crate::cookies::{CookieJar, SameSiteContext};
+#[cfg(feature = "stealth")]
+use crate::resource_loader::{
+    ResourceAcquisition, ResourceCacheKey, ResourceLoader, SharedFetchOutcome,
+};
 
 /// The wreq half of [`SsrfGuardResolver`]. `validate_url` only inspects the
 /// host *string*, so on its own it lets a public name that resolves inward
@@ -202,6 +206,7 @@ pub struct StealthHttpClient {
     platform: StealthPlatform,
     user_agent: Option<String>,
     user_agent_hints: Option<(String, String, &'static str)>,
+    resource_loader: ResourceLoader,
 }
 
 /// Scripted fetch exposes these headers before consuming the bounded body.
@@ -252,6 +257,7 @@ impl StealthHttpClient {
             platform,
             user_agent: None,
             user_agent_hints: None,
+            resource_loader: ResourceLoader::default(),
         }
     }
 
@@ -385,13 +391,77 @@ impl StealthHttpClient {
         self.fetch_request(url, request, callbacks, method, body, headers).await
     }
 
+    /// Bound the public scripts this client retains between fetches. Zero
+    /// disables retention; concurrent cacheable fetches are still shared.
+    pub fn set_resource_cache_limits(&self, max_entries: usize, max_bytes: usize) {
+        self.resource_loader.set_limits(max_entries, max_bytes);
+    }
+
     async fn fetch_with_profile(
         &self,
         url: &Url,
         request: ResourceRequest,
         callbacks: Option<&CallbackRegistry>,
     ) -> Result<Response, ObscuraNetError> {
+        let has_credentials = request.sends_credentials_to(url)
+            && !self.cookie_jar.get_cookie_header(url).is_empty();
+        let key = ResourceCacheKey::new(
+            url,
+            &request,
+            self.user_agent().await,
+            &*self.extra_headers.read().await,
+            has_credentials,
+        );
+        let Some(key) = key else {
+            return self.fetch_request(url, request, callbacks, "GET", None, None).await;
+        };
+
+        let mut receiver = match self.resource_loader.acquire(key) {
+            ResourceAcquisition::Cached(response) => {
+                self.fire_shared_callbacks(callbacks, url, &request, &response).await;
+                return Ok(response);
+            }
+            ResourceAcquisition::Leader(leader) => {
+                let result = self.fetch_request(url, request, callbacks, "GET", None, None).await;
+                leader.finish(result.as_ref().ok());
+                return result;
+            }
+            ResourceAcquisition::Follower(receiver) => receiver,
+        };
+        loop {
+            let outcome = { receiver.borrow().clone() };
+            match outcome {
+                Some(SharedFetchOutcome::Cacheable(response)) => {
+                    self.fire_shared_callbacks(callbacks, url, &request, &response).await;
+                    return Ok(response);
+                }
+                Some(SharedFetchOutcome::RetryUncoalesced) => break,
+                None if receiver.changed().await.is_err() => break,
+                None => {}
+            }
+        }
         self.fetch_request(url, request, callbacks, "GET", None, None).await
+    }
+
+    /// Report a response that was served without its own network request.
+    async fn fire_shared_callbacks(
+        &self,
+        callbacks: Option<&CallbackRegistry>,
+        url: &Url,
+        request: &ResourceRequest,
+        response: &Response,
+    ) {
+        let Some(callbacks) = callbacks else {
+            return;
+        };
+        let info = RequestInfo {
+            url: url.clone(),
+            method: "GET".to_string(),
+            headers: self.extra_headers.read().await.clone(),
+            resource_type: request.resource_type,
+        };
+        callbacks.fire_request(&info).await;
+        callbacks.fire_response(&info, response).await;
     }
 
     /// Continue a navigation without changing another page's headers or pool.
@@ -747,11 +817,14 @@ impl StealthHttpClient {
                 }
             }
         }
-        let response_headers: HashMap<String, String> = resp
-            .headers()
-            .iter()
-            .map(|(k, v)| (k.as_str().to_lowercase(), v.to_str().unwrap_or("").to_string()))
-            .collect();
+        let mut response_headers: HashMap<String, String> = HashMap::new();
+        for (k, v) in resp.headers().iter() {
+            crate::client::merge_response_header(
+                &mut response_headers,
+                k.as_str().to_lowercase(),
+                v.to_str().unwrap_or("").to_string(),
+            );
+        }
         let body_url = url.clone();
         Ok(StealthResponseHeaders {
             status: status.as_u16(),
@@ -786,7 +859,7 @@ mod tests {
     use url::Url;
 
     use super::{
-        StealthHttpClient, is_tracker_blocked, send_get_with_connection_reset_retry,
+        ResourceLoader, StealthHttpClient, is_tracker_blocked, send_get_with_connection_reset_retry,
         tracker_blocking_enabled,
     };
     use crate::client::{ObscuraNetError, SsrfGuardResolver};
@@ -1132,6 +1205,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn public_scripts_are_reused_across_pages_until_retention_is_disabled() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let requests = Arc::new(AtomicUsize::new(0));
+        let served = Arc::clone(&requests);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut request = [0u8; 2048];
+                let length = stream.read(&mut request).await.unwrap_or(0);
+                served.fetch_add(1, Ordering::SeqCst);
+                let policy = if request[..length].starts_with(b"GET /private.js") {
+                    "private, max-age=3600"
+                } else {
+                    "public, max-age=3600"
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nCache-Control: {policy}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n;;"
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            }
+        });
+        let client = StealthHttpClient::with_proxy(Arc::new(CookieJar::new()), None, true);
+        let fetch = |page: &'static str, script: &'static str| {
+            let request = crate::client::ResourceRequest::subresource(
+                crate::client::ResourceType::Script,
+                &origin.join(page).unwrap(),
+            );
+            let (client, script) = (&client, origin.join(script).unwrap());
+            async move {
+                client.fetch_resource_with_callbacks(&script, request, None).await.unwrap();
+            }
+        };
+
+        fetch("one", "app.js").await;
+        fetch("two", "app.js").await;
+        assert_eq!(requests.load(Ordering::SeqCst), 1, "public script is shared");
+
+        fetch("one", "private.js").await;
+        fetch("two", "private.js").await;
+        assert_eq!(requests.load(Ordering::SeqCst), 3, "private script is not");
+
+        client.cookie_jar.set_cookie("session=1", &origin);
+        fetch("one", "app.js").await;
+        assert_eq!(requests.load(Ordering::SeqCst), 4, "credentials bypass the cache");
+        client.cookie_jar.clear();
+
+        client.set_resource_cache_limits(0, 0);
+        fetch("one", "app.js").await;
+        assert_eq!(requests.load(Ordering::SeqCst), 5, "zero disables retention");
+    }
+
+    #[tokio::test]
     async fn stealth_post_does_not_retry_connection_reset() {
         let (port, server) = reset_fixture(false);
         let client = StealthHttpClient {
@@ -1145,6 +1272,7 @@ mod tests {
             platform: StealthPlatform::Windows,
             user_agent: None,
             user_agent_hints: None,
+            resource_loader: ResourceLoader::default(),
         };
         let url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
         let error = client
