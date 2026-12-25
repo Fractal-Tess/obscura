@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use obscura_dom::{parse_html, DomTree};
+use obscura_dom::{parse_html, DomTree, NodeData};
 use obscura_js::frame::FrameRealm;
 use obscura_js::ops::{CachedNetworkResponseBody, OriginStorage, max_live_frames, NavigationTiming, StoredNetworkResponseBody};
 use obscura_js::runtime::{HistoryUpdate, ObscuraJsRuntime};
@@ -334,6 +334,10 @@ pub struct Page {
     /// to the entry instead of appending a new one.
     pending_history_traversal: std::sync::Mutex<Option<usize>>,
     pub network_events: Vec<NetworkEvent>,
+    /// Whether any document this page loaded could run author code: a script,
+    /// an inline event handler, or an embedded browsing context. Never reset,
+    /// so a script-triggered navigation cannot hide that a script ran.
+    pub author_active_content_observed: bool,
     response_bodies: std::collections::HashMap<String, CachedNetworkResponseBody>,
     response_body_order: std::collections::VecDeque<String>,
     network_event_counter: u32,
@@ -388,6 +392,28 @@ const DEFAULT_NAVIGATION_CHAIN_LIMIT: usize = 10;
 
 fn default_navigation_timeout() -> std::time::Duration {
     navigation_timeout_from_env_value(std::env::var("OBSCURA_NAV_TIMEOUT_MS").ok().as_deref())
+}
+
+fn document_contains_author_active_content(dom: &DomTree) -> bool {
+    dom.descendants(dom.document()).into_iter().any(|node_id| {
+        dom.with_node(node_id, |node| {
+            let NodeData::Element { name, attrs, .. } = &node.data else {
+                return false;
+            };
+            let tag = name.local.as_ref();
+            ["script", "iframe", "frame", "object", "embed"]
+                .iter()
+                .any(|active| tag.eq_ignore_ascii_case(active))
+                || attrs.iter().any(|attribute| {
+                    let name = attribute.name.local.as_ref();
+                    attribute.name.prefix.is_none()
+                        && name
+                            .get(..2)
+                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("on"))
+                })
+        })
+        .unwrap_or(false)
+    })
 }
 
 fn navigation_timeout_from_env_value(value: Option<&str>) -> std::time::Duration {
@@ -1507,6 +1533,7 @@ impl Page {
             document_history_start: 0,
             pending_history_traversal: std::sync::Mutex::new(None),
             network_events: Vec::new(),
+            author_active_content_observed: false,
             response_bodies: std::collections::HashMap::new(),
             response_body_order: std::collections::VecDeque::new(),
             network_event_counter: 0,
@@ -4706,6 +4733,7 @@ impl Page {
             None => (parse_html(&body_text), base_content_type(response.content_type()).unwrap_or_default()),
         };
         self.content_type = document_content_type;
+        self.author_active_content_observed |= document_contains_author_active_content(&dom);
 
         self.title = dom
             .query_selector("title")
@@ -6510,6 +6538,15 @@ mod tests {
     use base64::Engine as _;
     use std::sync::Arc;
     use obscura_dom::parse_html;
+
+    #[test]
+    fn active_content_detection_is_conservative() {
+        let active = |html| super::document_contains_author_active_content(&parse_html(html));
+        assert!(!active("<html><body><main id=content>Static</main></body></html>"));
+        assert!(active("<script type=module src=app.js></script>"));
+        assert!(active("<body onload=hydrate()></body>"));
+        assert!(active("<iframe srcdoc='<script>parent.document</script>'></iframe>"));
+    }
 
     #[cfg(feature = "stealth")]
     #[test]
