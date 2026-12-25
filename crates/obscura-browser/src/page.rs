@@ -3092,6 +3092,8 @@ impl Page {
             return (Vec::new(), true);
         }
         let client = self.http_client.clone();
+        #[cfg(feature = "stealth")]
+        let stealth_client = self.stealth_client.clone();
         let page_callbacks = self.callbacks.clone();
         let script_initiator = self
             .url
@@ -3103,6 +3105,8 @@ impl Page {
             .enumerate()
             .map(|(order, (idx, nid, url))| {
                 let client = client.clone();
+                #[cfg(feature = "stealth")]
+                let stealth_client = stealth_client.clone();
                 let cbs = page_callbacks.clone();
                 let initiator = script_initiator.clone();
                 let url = url.clone();
@@ -3177,10 +3181,24 @@ impl Page {
                         ));
                     }
                     let request = ResourceRequest::subresource(ResourceType::Script, &initiator);
-                    match client
+                    // Same transport as the document and its modules: a second
+                    // client means a second handshake to the page's own origin
+                    // and a different TLS fingerprint than the navigation.
+                    #[cfg(feature = "stealth")]
+                    let result = if let Some(stealth_client) = stealth_client {
+                        stealth_client
+                            .fetch_resource_with_callbacks(&parsed, request, Some(&cbs))
+                            .await
+                    } else {
+                        client
+                            .fetch_resource_with_callbacks(&parsed, request, Some(&cbs))
+                            .await
+                    };
+                    #[cfg(not(feature = "stealth"))]
+                    let result = client
                         .fetch_resource_with_callbacks(&parsed, request, Some(&cbs))
-                        .await
-                    {
+                        .await;
+                    match result {
                         Ok(resp) => Some((
                             idx,
                             nid,
@@ -6510,6 +6528,44 @@ mod tests {
     use base64::Engine as _;
     use std::sync::Arc;
     use obscura_dom::parse_html;
+
+    #[cfg(feature = "stealth")]
+    #[tokio::test(flavor = "current_thread")]
+    async fn stealth_page_loads_classic_scripts_over_the_stealth_client() {
+        use std::io::{Read as _, Write as _};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            while let Ok((mut stream, _)) = listener.accept() {
+                let mut request = [0u8; 4096];
+                let length = stream.read(&mut request).unwrap_or(0);
+                let script = request[..length].starts_with(b"GET /app.js");
+                let (kind, body) = if script {
+                    ("application/javascript", "document.title = 'ran';")
+                } else {
+                    ("text/html", "<title>before</title><script src=/app.js></script>")
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                );
+            }
+        });
+        let context = Arc::new(BrowserContext::with_storage_and_network(
+            "stealth-scripts".into(), None, true, None, None, true,
+        ));
+        let mut page = Page::new("stealth-scripts".into(), context);
+        // Only the stealth client can reach the fixture.
+        page.http_client = Arc::new(obscura_net::ObscuraHttpClient::with_full_options(
+            Arc::new(obscura_net::CookieJar::new()), Some("http://127.0.0.1:9"), true,
+        ));
+
+        page.navigate(&format!("http://{address}/")).await.unwrap();
+
+        assert_eq!(page.evaluate("document.title"), "ran");
+    }
 
     #[cfg(feature = "stealth")]
     #[test]
