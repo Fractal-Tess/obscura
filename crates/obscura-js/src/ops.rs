@@ -5452,51 +5452,67 @@ async fn fetch_url_inner(
         && (!is_cors_safelisted_method(&req_method) || !unsafe_header_names.is_empty());
 
     if needs_preflight {
+        // A stealth page sends the preflight over the transport of the request
+        // it announces, so both carry one TLS fingerprint.
         #[cfg(feature = "stealth")]
-        let user_agent = {
-            let stealth = {
-                let st = state.borrow();
-                let gs = st.borrow::<SharedState>().borrow();
-                gs.stealth_client.clone()
-            };
-            match stealth {
-                Some(stealth) => stealth.user_agent().await,
-                None => user_agent.clone(),
+        let stealth = {
+            let st = state.borrow();
+            let gs = st.borrow::<SharedState>().borrow();
+            gs.stealth_client.clone()
+        };
+        #[cfg(feature = "stealth")]
+        let stealth_preflight = match stealth {
+            Some(stealth) => Some(
+                stealth_preflight(
+                    &stealth,
+                    &url,
+                    &page_origin,
+                    method.as_str(),
+                    &unsafe_header_names,
+                )
+                .await?,
+            ),
+            None => None,
+        };
+        #[cfg(not(feature = "stealth"))]
+        let stealth_preflight: Option<(reqwest::StatusCode, reqwest::header::HeaderMap)> = None;
+        let (preflight_status, preflight_headers) = match stealth_preflight {
+            Some(preflight) => preflight,
+            None => {
+                let mut preflight_request = client
+                    .request(reqwest::Method::OPTIONS, &url)
+                    .timeout(fetch_timeout())
+                    .header("Origin", &page_origin)
+                    .header("User-Agent", &user_agent)
+                    .header("Access-Control-Request-Method", method.as_str());
+                if !unsafe_header_names.is_empty() {
+                    preflight_request = preflight_request.header(
+                        "Access-Control-Request-Headers",
+                        unsafe_header_names.join(","),
+                    );
+                }
+                let preflight = preflight_request.send().await.map_err(|e| {
+                    deno_error::JsErrorBox::generic(format!("CORS preflight failed: {}", e))
+                })?;
+                (preflight.status(), preflight.headers().clone())
             }
         };
-        let mut preflight_request = client
-            .request(reqwest::Method::OPTIONS, &url)
-            .timeout(fetch_timeout())
-            .header("Origin", &page_origin)
-            .header("User-Agent", &user_agent)
-            .header("Access-Control-Request-Method", method.as_str());
-        if !unsafe_header_names.is_empty() {
-            preflight_request = preflight_request.header(
-                "Access-Control-Request-Headers",
-                unsafe_header_names.join(","),
-            );
-        }
-        let preflight = preflight_request.send().await.map_err(|e| {
-                deno_error::JsErrorBox::generic(format!("CORS preflight failed: {}", e))
-            })?;
 
         // Fetch spec: the preflight response's status must be an ok status
         // before its CORS headers are consulted (#973).
-        if !preflight.status().is_success() {
+        if !preflight_status.is_success() {
             return Err(deno_error::JsErrorBox::generic(format!(
                 "CORS preflight returned HTTP {}",
-                preflight.status()
+                preflight_status
             )));
         }
 
-        let allowed_origin = preflight
-            .headers()
+        let allowed_origin = preflight_headers
             .get("access-control-allow-origin")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
 
-        let allow_credentials = preflight
-            .headers()
+        let allow_credentials = preflight_headers
             .get("access-control-allow-credentials")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
@@ -5508,14 +5524,14 @@ async fn fetch_url_inner(
         }
 
         let allowed_methods =
-            parse_cors_header_list(preflight.headers(), "access-control-allow-methods")
+            parse_cors_header_list(&preflight_headers, "access-control-allow-methods")
         .ok_or_else(|| {
             deno_error::JsErrorBox::generic(
                 "CORS preflight returned an invalid Access-Control-Allow-Methods value",
             )
         })?;
         let allowed_headers =
-            parse_cors_header_list(preflight.headers(), "access-control-allow-headers")
+            parse_cors_header_list(&preflight_headers, "access-control-allow-headers")
         .ok_or_else(|| {
             deno_error::JsErrorBox::generic(
                 "CORS preflight returned an invalid Access-Control-Allow-Headers value",
@@ -5932,6 +5948,51 @@ fn fetch_response(
         body,
         redirected_from,
     }
+}
+
+/// Send a CORS preflight through the stealth client, in the shape the shared
+/// preflight checks read.
+#[cfg(feature = "stealth")]
+async fn stealth_preflight(
+    stealth: &StealthHttpClient,
+    url: &str,
+    page_origin: &str,
+    method: &str,
+    unsafe_header_names: &[String],
+) -> Result<(reqwest::StatusCode, reqwest::header::HeaderMap), deno_error::JsErrorBox> {
+    let failed = |error: String| {
+        deno_error::JsErrorBox::generic(format!("CORS preflight failed: {error}"))
+    };
+    let parsed = url::Url::parse(url).map_err(|error| failed(error.to_string()))?;
+    let mut headers = HashMap::from([
+        ("origin".to_string(), page_origin.to_string()),
+        ("access-control-request-method".to_string(), method.to_string()),
+    ]);
+    if !unsafe_header_names.is_empty() {
+        headers.insert(
+            "access-control-request-headers".to_string(),
+            unsafe_header_names.join(","),
+        );
+    }
+    let response = tokio::time::timeout(
+        fetch_timeout(),
+        stealth.send_single("OPTIONS", &parsed, &headers, &[], false, false),
+    )
+    .await
+    .map_err(|_| failed("timed out".to_string()))?
+    .map_err(|error| failed(error.to_string()))?;
+    // A blocked tracker reports status 0, which no preflight may accept.
+    let status = reqwest::StatusCode::from_u16(response.status)
+        .map_err(|_| failed("request was blocked".to_string()))?;
+    let headers = response
+        .headers
+        .iter()
+        .filter_map(|(name, value)| {
+            let name = reqwest::header::HeaderName::from_bytes(name.as_bytes()).ok()?;
+            Some((name, reqwest::header::HeaderValue::from_str(value).ok()?))
+        })
+        .collect();
+    Ok((status, headers))
 }
 
 /// Stealth-mode scripted fetch()/XHR: mirrors op_fetch_url's redirect, SSRF,
